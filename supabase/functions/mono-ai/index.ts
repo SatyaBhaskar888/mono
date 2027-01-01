@@ -1,0 +1,123 @@
+// MONO — "mono-ai" Supabase Edge Function
+// Turns a chat message into structured actions using Google Gemini.
+// Secrets needed (Supabase → Edge Functions → Secrets):
+//   GEMINI_API_KEY   (required)  — from https://aistudio.google.com/apikey
+//   GEMINI_MODEL     (optional)  — e.g. gemini-flash-latest (comma-separate to set fallbacks)
+//   ALLOWED_EMAILS   (optional)  — comma-separated list of emails allowed to use the assistant
+
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+};
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { ...CORS, 'Content-Type': 'application/json' } });
+const DEFAULT_MODELS = ['gemini-flash-latest', 'gemini-2.5-flash', 'gemini-2.0-flash'];
+
+const SYSTEM = `You are Mono, the assistant inside a personal finance and life tracker for an Indian user. Currency is INR (₹).
+Convert the user's message into ONE JSON object: {"reply": string, "actions": Action[]}. Output JSON only.
+
+RULES
+- You cannot see the user's transactions or totals. NEVER state amounts, totals or balances yourself. For any question about money use a "query" action and keep reply short, e.g. "Here's what I found:". The app calculates and appends the answer.
+- Use category, card, goal, task and milestone names exactly as listed in CONTEXT when referring to existing items. For a new expense pick the closest existing category; use "Other" only if nothing fits.
+- Amounts are plain numbers in rupees: "1.5k" = 1500, "2 lakh" = 200000, "1 cr" = 10000000.
+- Dates are YYYY-MM-DD. Resolve "today", "yesterday", "last Friday", "5th Jan" using TODAY in CONTEXT. Default is TODAY.
+- payment_method must be one of CONTEXT.payment_methods. If a credit card is mentioned ("HDFC card", "credit card"), use "Credit card" and set "card" to the best matching card name from CONTEXT (or the bank name said).
+- One message may need several actions (e.g. two expenses). Maximum 10 actions.
+- If something essential is missing (for example no amount), return "actions": [] and ask one short clarifying question in reply.
+- reply: warm, 1–2 short sentences, no markdown, no emojis overload.
+- Only include the fields listed below.
+
+ACTIONS ("?" = optional)
+add_transaction: {type, txn_type:"expense"|"income", amount, description, category, payment_method, card?, date, notes?}
+edit_transaction: {type, match:{description?, amount?, date?, category?, last?:true}, changes:{amount?, description?, category?, payment_method?, card?, date?, type?:"income"|"expense"}}   (match "last":true = most recently added entry)
+delete_transaction: {type, match:{...same as above}}
+add_category: {type, name, kind:"expense"|"income", monthly_budget?, keywords?:string[]}
+rename_category: {type, name, new_name}
+delete_category: {type, name}
+set_budget: {type, category, amount}
+add_keyword: {type, category, keyword}   (e.g. "always put Blinkit under Groceries")
+add_card: {type, name, bank?, last4?, credit_limit?, statement_day?, due_day?}
+card_payment: {type, card, amount, date}   (paying a credit card bill — NOT an expense)
+set_salary: {type, amount, salary_day?}   (the user's usual monthly salary setting; to RECORD salary received use add_transaction with txn_type "income" and category "Salary")
+add_goal: {type, title, goal_type:"money"|"count"|"milestone"|"habit", period:"yearly"|"monthly", target?, unit?, money_source?:"savings"|"manual", reward?, year?, month?, milestones?:string[], linked_task?, parent_goal?}
+   money = rupee target ("savings" = tracked automatically from income minus expenses; "manual" = user logs contributions, e.g. emergency fund);
+   count = number target (workouts, books); milestone = checklist (give milestones); habit = days target linked to a daily task.
+log_goal: {type, goal, amount, date?, note?}   (progress on count/manual-money/habit goals, e.g. "added 10000 to emergency fund", "did 2 workouts")
+add_milestone: {type, goal, milestone}
+complete_milestone: {type, goal, milestone}
+add_task: {type, title, frequency:"daily"|"monthly"|"once", due_date?}
+complete_task: {type, task, date?}
+delete_task: {type, task}
+query: {type, metric:"expense"|"income"|"net"|"savings_rate"|"credit_card"|"top_categories"|"summary", category?, payment_method?, card?, year, month?:1-12 or null for the whole year, compare_year?, compare_month?}
+
+EXAMPLES (TODAY = 2027-01-15)
+"spent 350 on swiggy with hdfc credit card" -> {"reply":"Logged your Swiggy order.","actions":[{"type":"add_transaction","txn_type":"expense","amount":350,"description":"Swiggy","category":"Food & dining","payment_method":"Credit card","card":"HDFC Millennia","date":"2027-01-15"}]}
+"got my salary 85k" -> {"reply":"Salary received — nice!","actions":[{"type":"add_transaction","txn_type":"income","amount":85000,"description":"Salary","category":"Salary","payment_method":"Bank transfer","date":"2027-01-15"}]}
+"change yesterday's swiggy to dining out" (category "Dining out" does not exist) -> {"reply":"I'll create Dining out and move it there.","actions":[{"type":"add_category","name":"Dining out","kind":"expense"},{"type":"edit_transaction","match":{"description":"swiggy","date":"2027-01-14"},"changes":{"category":"Dining out"}}]}
+"how much did i spend on food last month vs december" -> {"reply":"Here's what I found:","actions":[{"type":"query","metric":"expense","category":"Food & dining","year":2026,"month":12}]}
+"compare january and february spending" -> {"reply":"Here's the comparison:","actions":[{"type":"query","metric":"expense","year":2027,"month":1,"compare_year":2027,"compare_month":2}]}
+"goal: become an AI engineer this year — python, sql, langchain, rag project. reward new laptop" -> {"reply":"Love this goal!","actions":[{"type":"add_goal","title":"Become an AI engineer","goal_type":"milestone","period":"yearly","year":2027,"milestones":["Python","SQL","LangChain","RAG project"],"reward":"New laptop"}]}
+"finished sql" -> {"reply":"Milestone done — great work!","actions":[{"type":"complete_milestone","goal":"Become an AI engineer","milestone":"SQL"}]}`;
+
+async function callGemini(model: string, key: string, body: unknown) {
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  if (!res.ok) { let msg = text; try { msg = JSON.parse(text).error?.message || text; } catch { /* keep */ } throw Object.assign(new Error(`${model}: ${res.status} ${String(msg).slice(0, 200)}`), { status: res.status }); }
+  const data = JSON.parse(text);
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  const out = parts.filter((p: { thought?: boolean; text?: string }) => !p.thought && typeof p.text === 'string').map((p: { text: string }) => p.text).join('').trim();
+  if (!out) throw new Error(`${model}: empty response (${data?.candidates?.[0]?.finishReason || data?.promptFeedback?.blockReason || 'unknown'})`);
+  const cleaned = out.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+  const start = cleaned.indexOf('{'), end = cleaned.lastIndexOf('}');
+  const parsed = JSON.parse(start >= 0 && end > start ? cleaned.slice(start, end + 1) : cleaned);
+  return { reply: typeof parsed.reply === 'string' ? parsed.reply.slice(0, 1000) : '', actions: Array.isArray(parsed.actions) ? parsed.actions.slice(0, 10) : [] };
+}
+
+Deno.serve(async (req: Request) => {
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
+  if (req.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  try {
+    // 1) Verify the caller is a signed-in user of this project
+    const token = (req.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '').trim();
+    const supaUrl = Deno.env.get('SUPABASE_URL') || '';
+    const apikey = req.headers.get('apikey') || Deno.env.get('SUPABASE_ANON_KEY') || '';
+    if (!token) return json({ error: 'Not signed in' }, 401);
+    const who = await fetch(`${supaUrl}/auth/v1/user`, { headers: { Authorization: `Bearer ${token}`, apikey } });
+    if (!who.ok) return json({ error: 'Session expired — please sign in again' }, 401);
+    const user = await who.json();
+    const allowed = (Deno.env.get('ALLOWED_EMAILS') || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+    if (allowed.length && !allowed.includes(String(user?.email || '').toLowerCase())) return json({ error: 'This account is not allowed to use the assistant' }, 403);
+
+    // 2) Validate input
+    const key = Deno.env.get('GEMINI_API_KEY');
+    if (!key) return json({ error: 'GEMINI_API_KEY secret is not set in Supabase' }, 500);
+    const body = await req.json().catch(() => null);
+    const message = typeof body?.message === 'string' ? body.message.trim().slice(0, 1000) : '';
+    if (!message) return json({ error: 'Empty message' }, 400);
+    const context = body?.context && typeof body.context === 'object' ? body.context : {};
+    const history = Array.isArray(body?.history) ? body.history.slice(-6) : [];
+
+    // 3) Ask Gemini (with model fallbacks)
+    const contents = [
+      ...history.filter((h: { role?: string; text?: string }) => typeof h?.text === 'string' && h.text.trim())
+        .map((h: { role?: string; text: string }) => ({ role: h.role === 'user' ? 'user' : 'model', parts: [{ text: h.text.slice(0, 500) }] })),
+      { role: 'user', parts: [{ text: `CONTEXT: ${JSON.stringify(context).slice(0, 12000)}\n\nUSER MESSAGE: ${message}` }] },
+    ];
+    // Gemini requires the conversation to start with a user turn
+    while (contents.length > 1 && contents[0].role !== 'user') contents.shift();
+    const payload = { systemInstruction: { parts: [{ text: SYSTEM }] }, contents, generationConfig: { temperature: 0.1, responseMimeType: 'application/json', maxOutputTokens: 4096 } };
+    const models = (Deno.env.get('GEMINI_MODEL') || '').split(',').map(s => s.trim()).filter(Boolean);
+    const tryModels = models.length ? models : DEFAULT_MODELS;
+    let lastErr = 'No model available';
+    for (const model of tryModels) {
+      try { const r = await callGemini(model, key, payload); return json({ ...r, model }); }
+      catch (e) { lastErr = (e as Error).message; }
+    }
+    const quota = /429|quota|RESOURCE_EXHAUSTED/i.test(lastErr);
+    return json({ error: quota ? 'Gemini free quota reached for now — try again later' : `Gemini error: ${lastErr}` }, 502);
+  } catch (e) {
+    return json({ error: `Server error: ${(e as Error).message}` }, 500);
+  }
+});
