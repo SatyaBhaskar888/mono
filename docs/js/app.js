@@ -1,8 +1,9 @@
 // MONO — main application
-import * as L from './logic.js';
-import { exportWorkbook } from './excel.js';
+import * as L from './logic.js?v=2';
+import { exportWorkbook } from './excel.js?v=2';
+import * as GR from './growth.js?v=2';
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const CFG_KEY = 'mono.config.v1', THEME_KEY = 'mono.theme', CHAT_KEY = 'mono.chat.v1';
 const SUPABASE_URLS = ['https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/+esm', 'https://esm.sh/@supabase/supabase-js@2.45.4'];
 const AI_FUNCTION = 'mono-ai';
@@ -30,6 +31,7 @@ const P = {
   ai: '<path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z"/>',
   goals: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>',
   tasks: '<rect x="4" y="4" width="16" height="16" rx="4"/><path d="m8 12 3 3 5-6"/>',
+  growth: '<path d="M12 21v-9"/><path d="M12 12c0-4.4 3.1-7.5 8-7.5 0 4.9-3.1 8-8 7.5z"/><path d="M12 14.5c0-3.3-2.4-5.8-7-5.8 0 3.9 2.4 6.2 7 5.8z"/>',
   cards: '<rect x="2" y="5" width="20" height="14" rx="3"/><path d="M2 10h20M6 15h4"/>',
   reports: '<path d="M4 20V4m0 16h17M8 15l4-4 3 2 5-7"/>',
   settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
@@ -43,7 +45,7 @@ const P = {
 const icon = (n, cls = '') => `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${P[n] || ''}</svg>`;
 const PAGES = [
   ['overview', 'Overview', 'overview'], ['money', 'Money', 'money'], ['assistant', 'Ask Mono', 'ai'], ['goals', 'Goals & rewards', 'goals'],
-  ['tasks', 'Tasks & habits', 'tasks'], ['cards', 'Credit cards', 'cards'], ['reports', 'Reports & Excel', 'reports'], ['settings', 'Settings', 'settings'],
+  ['tasks', 'Tasks & habits', 'tasks'], ['growth', 'Growth', 'growth'], ['cards', 'Credit cards', 'cards'], ['reports', 'Reports & Excel', 'reports'], ['settings', 'Settings', 'settings'],
 ];
 
 // ---------- small UI helpers ----------
@@ -140,7 +142,14 @@ async function loadAll() {
     if (error) throw error;
     S.categories = (data || []).map(r => cleanRow('categories', r));
   }
+  try { const g = await GR.loadGrowth(); if (g.firstRun) await seedTasks(); }
+  catch (e) { console.error(e); GR.G.error = 'Could not load growth data: ' + friendlyError(e); }
   S.loaded = true;
+}
+// Monthly tasks requested on 1 Jan 2027 — added once, when the Growth tables are first set up
+const SEED_MONTHLY_TASKS = ['Clean the bike', 'Lubricate the moving parts'];
+async function seedTasks() {
+  for (const title of SEED_MONTHLY_TASKS) if (!S.tasks.some(t => L.norm(t.title) === L.norm(title))) await dbInsert('tasks', { title, frequency: 'monthly' });
 }
 async function dbInsert(key, row) {
   const { data, error } = await sb.from(TABLES[key]).insert(row).select().single();
@@ -224,8 +233,9 @@ function render() {
   document.querySelectorAll('.bottom-nav .ask').forEach(b => b.classList.toggle('active', S.page === 'assistant'));
   const page = PAGES.find(p => p[0] === S.page); document.getElementById('crumb').textContent = page ? page[1] : '';
   document.getElementById('period-label').textContent = S.page === 'reports' ? `Year ${S.year}` : periodLabel();
+  document.getElementById('period').style.visibility = S.page === 'growth' || S.page === 'assistant' ? 'hidden' : '';
   const view = document.getElementById('view');
-  const fn = { overview: pageOverview, money: pageMoney, assistant: pageAssistant, goals: pageGoals, tasks: pageTasks, cards: pageCards, reports: pageReports, settings: pageSettings }[S.page] || pageOverview;
+  const fn = { overview: pageOverview, money: pageMoney, assistant: pageAssistant, goals: pageGoals, tasks: pageTasks, growth: GR.pageGrowth, cards: pageCards, reports: pageReports, settings: pageSettings }[S.page] || pageOverview;
   try { view.innerHTML = fn(); } catch (e) { console.error(e); view.innerHTML = `<div class="card pad"><div class="empty"><span class="big">⚠️</span>Something went wrong rendering this page.<br><small>${esc(e.message)}</small></div></div>`; }
   if (S.page === 'assistant') { const m = document.getElementById('msgs'); if (m) m.scrollTop = m.scrollHeight; }
 }
@@ -308,6 +318,7 @@ function pageOverview() {
           ${activeGoals.length ? activeGoals.map(({ g, p }) => `<div class="budget-row"><div class="top"><b>${esc(g.title)}</b><span class="pill ${p.tone}">${p.status}</span></div><div class="track"><span class="${p.tone === 'warn' ? 'warn' : p.tone === 'bad' ? 'bad' : ''}" style="width:${p.bar.toFixed(1)}%"></span><i class="exp" style="left:${Math.min(100, p.expected).toFixed(1)}%"></i></div><div class="top" style="margin:7px 0 0"><span>${L.fmtGoalValue(g, p.current)} of ${L.fmtGoalValue(g, p.target)}</span><span>${p.pct.toFixed(0)}%</span></div></div>`).join('') : `<div class="empty" style="padding:14px">No goals yet. <a href="#" data-act="goal-add">Create one</a></div>`}
         </div></div>
         <div class="card"><div class="card-head"><div><h2>Budgets</h2><p>${esc(L.MONTHS[S.month])} spend vs limits</p></div></div><div class="card-body">${budgets(monthTx)}</div></div>
+        ${GR.overviewCard()}
         <div class="card"><div class="card-head"><div><h2>Today's focus</h2><p>${doneCount} of ${dueTasks.length} done</p></div><button class="btn sm" data-nav="tasks">Open ${icon('right')}</button></div><div class="card-body" style="padding-top:8px">
           ${dueTasks.slice(0, 4).map(taskRow).join('') || `<div class="empty" style="padding:14px">No tasks. <a href="#" data-nav="tasks">Add one</a></div>`}</div></div>
       </div>
@@ -370,7 +381,7 @@ function txForm(t, type) {
 }
 
 // ---------- Assistant ----------
-const SUGGESTIONS = ['Spent 350 on Swiggy using credit card', 'Salary 85000', 'How much did I spend on food this month?', 'Summary of last month', 'Add yearly goal save 300000 reward Goa trip', 'Add daily task study AI for 2 hours', 'Set budget for Food & dining to 8000', 'Put blinkit under Groceries', 'Undo'];
+const SUGGESTIONS = ['Lunch 250, uber 180, coffee 90', "What's pending today?", "Mark today's study done", 'Log pull-ups 10 8 8', 'Spent 350 on Swiggy using credit card', 'Salary 85000', 'How much did I spend on food this month?', 'Summary of last month', 'Add yearly goal save 300000 reward Goa trip', 'Add daily task study AI for 2 hours', 'Set budget for Food & dining to 8000', 'Put blinkit under Groceries', 'Undo'];
 function msgHtml(m) {
   if (m.role === 'user') return `<div class="msg me">${esc(m.text)}</div>`;
   let extra = '';
@@ -386,7 +397,7 @@ function pageAssistant() {
   const mode = S.aiMode === 'ai' ? '<span class="pill ok">● Gemini connected</span>' : S.aiMode === 'rules' ? '<span class="pill warn">● Smart rules mode</span>' : '<span class="pill muted">● Ready</span>';
   const msgs = S.chat.length ? S.chat : [{ role: 'ai', text: `Hi ${firstName()}! I'm Mono ✦\nTell me what you spent, earned or achieved — I'll sort it into the right place. Ask me anything about your money too.` }];
   return `<div class="heading"><div><p class="eyebrow">Your smart companion</p><h1>Just say it naturally.</h1><p>Every change is shown for your confirmation before it's saved.</p></div><div class="actions">${mode}${S.chat.length ? `<button class="btn sm" data-act="chat-clear">Clear chat</button>` : ''}</div></div>
-    <div class="chat-layout"><div class="card chat"><div class="chat-head"><div class="ai-orb">✦</div><div><b>Mono</b><small>${S.aiMode === 'rules' && S.aiNote ? esc(S.aiNote) : 'Understands expenses, income, categories, goals and tasks'}</small></div></div>
+    <div class="chat-layout"><div class="card chat"><div class="chat-head"><div class="ai-orb">✦</div><div><b>Mono</b><small>${S.aiMode === 'rules' && S.aiNote ? esc(S.aiNote) : 'Understands money, goals, tasks and your Growth plan — typos are fine'}</small></div></div>
       <div class="msgs" id="msgs" aria-live="polite">${msgs.map(msgHtml).join('')}${S.busy ? '<div class="msg ai typing"><i></i><i></i><i></i></div>' : ''}</div>
       <form class="composer" data-form="chat"><input class="input" id="chat-input" name="text" maxlength="1000" autocomplete="off" placeholder="e.g. Paid 1200 for groceries at DMart yesterday" ${S.busy ? 'disabled' : ''}><button class="btn primary" ${S.busy ? 'disabled' : ''} aria-label="Send">${icon('send')}</button></form></div>
       <div class="grid" style="gap:16px"><div class="card pad"><h2 style="margin:0 0 6px;font-size:15px">Try saying</h2><p style="color:var(--muted);font-size:12px;margin:0 0 14px">Tap to send</p><div class="chips">${SUGGESTIONS.map(s => `<button data-act="chip" data-text="${esc(s)}">${esc(s)}</button>`).join('')}</div></div>
@@ -582,13 +593,14 @@ function saveChat() { try { localStorage.setItem(CHAT_KEY + '.' + S.user.id, JSO
 function loadChat() {
   try { const d = JSON.parse(localStorage.getItem(CHAT_KEY + '.' + S.user.id) || 'null'); if (d) { S.chat = d.chat || []; S.pending = d.pending || {}; for (const p of Object.values(S.pending)) if (p.status === 'running') p.status = 'pending'; } } catch { /* ignore */ }
 }
-function parserCtx() { return { today: today(), categories: S.categories, cards: S.cards, goals: S.goals, milestones: S.milestones, tasks: S.tasks }; }
+function parserCtx() { return { today: today(), categories: S.categories, cards: S.cards, goals: S.goals, milestones: S.milestones, tasks: S.tasks, growth: GR.rulesContext(todayISO()) }; }
 async function callAI(text) {
   const context = {
     today: todayISO(), weekday: new Date().toLocaleDateString('en-US', { weekday: 'long' }),
     categories: S.categories.map(c => ({ name: c.name, kind: c.kind })), cards: S.cards.map(c => c.name),
     goals: S.goals.map(g => ({ title: g.title, goal_type: g.goal_type, period: g.period, year: g.year, month: g.month, milestones: S.milestones.filter(m => m.goal_id === g.id).map(m => m.title) })),
-    tasks: S.tasks.map(t => ({ title: t.title, frequency: t.frequency })), payment_methods: L.PAYMENT_METHODS,
+    tasks: S.tasks.map(t => ({ title: t.title, frequency: t.frequency, done_now: L.isTaskDone(t, S.completions, today()) })), payment_methods: L.PAYMENT_METHODS,
+      growth_today: GR.chatContext(todayISO()),
   };
   const history = S.chat.slice(-7, -1).map(m => ({ role: m.role === 'user' ? 'user' : 'model', text: String(m.text).slice(0, 500) }));
   const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error('AI took too long to respond')), 30000));
@@ -608,12 +620,12 @@ async function sendChat(text) {
   S.chat.push({ role: 'user', text }); S.busy = true; render();
   let result, engine;
   try { result = await callAI(text); engine = `✦ Gemini${result.model ? ' · ' + result.model : ''}`; S.aiMode = 'ai'; S.aiNote = ''; }
-  catch (e) { result = L.parseMessage(text, parserCtx()); engine = '⚡ Smart rules'; S.aiMode = 'rules'; S.aiNote = `AI offline: ${e.message}. Using built-in rules.`; }
+  catch (e) { result = L.parseMessage(text, parserCtx()); engine = `⚡ Smart rules · AI offline: ${String(e.message || 'unavailable').slice(0, 120)}`; S.aiMode = 'rules'; S.aiNote = `AI offline: ${e.message}. Using built-in rules.`; }
   const { actions, errors } = L.normalizeActions(result.actions, today());
   const queries = actions.filter(a => a.type === 'query'); const changes = actions.filter(a => a.type !== 'query');
   let reply = String(result.reply || '').slice(0, 1200).trim();
   const dataCtx = { today: today(), transactions: S.transactions, categories: S.categories, cards: S.cards };
-  for (const q of queries) reply += (reply ? '\n\n' : '') + L.answerQuery(q, dataCtx);
+  for (const q of queries) reply += (reply ? '\n\n' : '') + (q.metric === 'growth_today' ? GR.todaySummary(todayISO()) + '\n\n' + tasksPendingText() : L.answerQuery(q, dataCtx));
   if (errors.length && !actions.length) reply += (reply ? '\n' : '') + errors.join(' ');
   if (!reply) reply = changes.length ? 'Please confirm:' : "I didn't catch that — try “spent 250 on coffee”.";
   const msg = { role: 'ai', text: reply, engine };
@@ -622,6 +634,13 @@ async function sendChat(text) {
     S.pending[pid] = { actions: changes, lines: changes.map(a => L.describeAction(a, ctx)), status: 'pending' }; msg.pid = pid;
   }
   S.chat.push(msg); S.busy = false; saveChat(); render();
+}
+function tasksPendingText() {
+  const t = today(); const open = S.tasks.filter(x => !L.isTaskDone(x, S.completions, t));
+  if (!S.tasks.length) return '🗂 No tasks yet.';
+  if (!open.length) return '🗂 All your tasks are done ✓';
+  const label = x => x.frequency === 'monthly' ? ' (this month)' : x.frequency === 'daily' ? ' (today)' : x.due_date ? ` (due ${L.prettyDate(x.due_date, false)})` : '';
+  return `🗂 Tasks still open:\n${open.slice(0, 10).map(x => `• ${x.title}${label(x)}`).join('\n')}${open.length > 10 ? `\n…and ${open.length - 10} more` : ''}`;
 }
 function resolveCategory(name, kind, description) {
   const pool = S.categories.filter(c => c.kind === kind);
@@ -685,7 +704,12 @@ async function executeAction(a) {
     case 'log_goal': { const g = needGoal(a.goal); if (g.goal_type === 'milestone') throw new Error('Milestone goals move by completing milestones'); if (g.goal_type === 'money' && g.money_source !== 'manual') throw new Error(`“${g.title}” updates automatically from your savings`); if (g.goal_type === 'habit' && g.linked_task_id) { const t = S.tasks.find(x => x.id === g.linked_task_id); if (t) return completeTask(t, a.date); } await dbInsert('goalLogs', { goal_id: g.id, amount: a.amount, logged_on: a.date, note: a.note || null }); return `Logged ${g.goal_type === 'money' ? L.inr(a.amount) : a.amount} on “${g.title}”`; }
     case 'add_milestone': { const g = needGoal(a.goal); await dbInsert('milestones', { goal_id: g.id, title: a.milestone, sort: S.milestones.filter(m => m.goal_id === g.id).length }); return `Added milestone “${a.milestone}”`; }
     case 'complete_milestone': { const g = needGoal(a.goal); const m = L.findByName(S.milestones.filter(x => x.goal_id === g.id), a.milestone, 'title'); if (!m) throw new Error(`No milestone “${a.milestone}” in ${g.title}`); await dbUpdate('milestones', m.id, { done: true, done_at: todayISO() }); return `Milestone “${m.title}” done 🎉`; }
-    case 'add_task': await dbInsert('tasks', { title: a.title, frequency: a.frequency, due_date: a.due_date }); return `Added “${a.title}”`;
+    case 'add_task': {
+      const dup = S.tasks.find(t => L.norm(t.title) === L.norm(a.title) && t.frequency === a.frequency);
+      if (dup) return `“${dup.title}” is already in your ${a.frequency === 'once' ? 'to-dos' : a.frequency + ' tasks'}`;
+      await dbInsert('tasks', { title: a.title, frequency: a.frequency, due_date: a.due_date }); return `Added ${a.frequency === 'once' ? 'to-do' : a.frequency + ' task'} “${a.title}”`;
+    }
+    case 'growth_check': case 'growth_log': case 'growth_measure': return GR.executeAction(a);
     case 'complete_task': return completeTask(needTask(a.task), a.date);
     case 'delete_task': { const t = needTask(a.task); await removeRow('tasks', t.id); return `Deleted “${t.title}”`; }
     default: throw new Error('Unsupported action');
@@ -767,7 +791,7 @@ document.addEventListener('click', e => {
     case 'ai-test': guarded(async () => { toast('Testing AI…'); try { const r = await callAI('how much did I spend this month?'); S.aiMode = 'ai'; toast(`AI connected ✦ ${r.model || ''}`); } catch (err) { S.aiMode = 'rules'; toast('AI not reachable: ' + err.message, true); } }); break;
     case 'export-xlsx': guarded(async () => { toast('Building your Excel workbook…'); await exportWorkbook(S, S.year); toast('Excel downloaded ✦'); }); break;
     case 'export-json': {
-      const data = { app: 'MONO', version: VERSION, exported_at: new Date().toISOString(), profile: S.profile, ...Object.fromEntries(Object.keys(TABLES).map(k => [k, S[k]])) };
+      const data = { app: 'MONO', version: VERSION, exported_at: new Date().toISOString(), profile: S.profile, ...Object.fromEntries(Object.keys(TABLES).map(k => [k, S[k]])), growth: GR.backup() };
       const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })); const a = document.createElement('a');
       a.href = url; a.download = `MONO-backup-${todayISO()}.json`; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 3000); toast('Backup downloaded'); break;
     }
@@ -879,4 +903,5 @@ async function boot() {
   const { data, error } = await sb.auth.getSession();
   if (error || !data.session) { if (!started) renderLogin(error ? friendlyError(error) : ''); }
 }
+GR.initGrowth({ sb: () => sb, userId: () => S.user?.id, toast, friendlyError, render, icon, metric, go, page: () => S.page });
 boot();

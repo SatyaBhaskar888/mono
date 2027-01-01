@@ -311,11 +311,13 @@ export function answerQuery(q, data) {
 }
 
 // ---------- action validation (used for both Gemini and rule-based output) ----------
-const ACTION_TYPES = ['add_transaction','edit_transaction','delete_transaction','add_category','rename_category','delete_category','set_budget','add_keyword','add_card','card_payment','set_salary','add_goal','log_goal','add_milestone','complete_milestone','add_task','complete_task','delete_task','query'];
+const ACTION_TYPES = ['add_transaction','edit_transaction','delete_transaction','add_category','rename_category','delete_category','set_budget','add_keyword','add_card','card_payment','set_salary','add_goal','log_goal','add_milestone','complete_milestone','add_task','complete_task','delete_task','growth_check','growth_log','growth_measure','query'];
 const str = (v, max = 150) => (typeof v === 'string' || typeof v === 'number') ? String(v).trim().slice(0, max) : '';
 const posNum = v => { const n = num(v); return Number.isFinite(n) && n > 0 && n < 1e9 ? round2(n) : null; };
 const intIn = (v, lo, hi) => { const n = Math.round(num(v)); return Number.isFinite(n) && n >= lo && n <= hi ? n : null; };
 const dateOr = (v, fallback) => (isISODate(v) ? v : fallback);
+const capFirst = s => s.charAt(0).toUpperCase() + s.slice(1);
+const AREA_OF = v => { const s = norm(v); if (/stud|learn|course/.test(s)) return 'study'; if (/fit|work ?out|gym|exercis|train/.test(s)) return 'fitness'; if (/habit/.test(s)) return 'habits'; return ''; };
 export function normPayment(v, hasCard) {
   const s = norm(v);
   const hit = PAYMENT_METHODS.find(p => norm(p) === s);
@@ -341,7 +343,7 @@ function normMatch(m, todayISO) {
 }
 export function normalizeActions(raw, today) {
   const todayISO = toISO(today); const actions = []; const errors = [];
-  for (const a of Array.isArray(raw) ? raw.slice(0, 10) : []) {
+  for (const a of Array.isArray(raw) ? raw.slice(0, 15) : []) {
     if (!a || typeof a !== 'object' || !ACTION_TYPES.includes(a.type)) { errors.push('Skipped an unsupported action.'); continue; }
     const t = a.type; let x = null;
     switch (t) {
@@ -392,11 +394,27 @@ export function normalizeActions(raw, today) {
       }
       case 'log_goal': { const amount = num(a.amount); if (str(a.goal) && Number.isFinite(amount) && amount !== 0 && Math.abs(amount) < 1e9) x = { type: t, goal: str(a.goal, 150), amount: round2(amount), date: dateOr(a.date, todayISO), note: str(a.note, 200) }; break; }
       case 'add_milestone': case 'complete_milestone': if (str(a.goal) && str(a.milestone)) x = { type: t, goal: str(a.goal, 150), milestone: str(a.milestone, 150) }; break;
-      case 'add_task': if (str(a.title)) x = { type: t, title: str(a.title, 150), frequency: ['daily','monthly','once'].includes(a.frequency) ? a.frequency : 'once', due_date: isISODate(a.due_date) ? a.due_date : null }; break;
+      case 'add_task': if (str(a.title)) x = { type: t, title: capFirst(str(a.title, 150)), frequency: ['daily','monthly','once'].includes(a.frequency) ? a.frequency : 'once', due_date: isISODate(a.due_date) ? a.due_date : null }; break;
       case 'complete_task': if (str(a.task)) x = { type: t, task: str(a.task, 150), date: dateOr(a.date, todayISO) }; break;
       case 'delete_task': if (str(a.task)) x = { type: t, task: str(a.task, 150) }; break;
+      case 'growth_check': {
+        const all = a.all === true || a.all === 'true'; const item = str(a.item, 200);
+        if (!all && !item) { errors.push('Tell me which item to tick.'); break; }
+        x = { type: t, area: AREA_OF(a.area), all, item, done: a.done === false || a.done === 'false' ? false : true, date: dateOr(a.date, todayISO) }; break;
+      }
+      case 'growth_log': {
+        const ex = str(a.exercise, 150);
+        const reps = (Array.isArray(a.reps) ? a.reps : String(a.reps ?? '').split(/[^\d.]+/)).map(v => Math.round(num(v))).filter(n => Number.isFinite(n) && n >= 0 && n < 1000).slice(0, 10);
+        if (!ex || !reps.length) { errors.push('A workout log needs an exercise and its reps.'); break; }
+        const w = num(a.weight); x = { type: t, exercise: ex, reps, weight: Number.isFinite(w) && w > 0 && w < 500 ? round2(w) : null, date: dateOr(a.date, todayISO) }; break;
+      }
+      case 'growth_measure': {
+        const ok = (v, lo, hi) => { const n = num(v); return Number.isFinite(n) && n >= lo && n <= hi ? round2(n) : null; };
+        x = { type: t, weight: ok(a.weight, 20, 300), waist: ok(a.waist, 30, 250), date: dateOr(a.date, todayISO) };
+        if (!x.weight && !x.waist) { errors.push('A check-in needs a weight or waist value.'); x = null; } break;
+      }
       case 'query': {
-        const metrics = ['expense','income','net','savings_rate','credit_card','top_categories','summary'];
+        const metrics = ['expense','income','net','savings_rate','credit_card','top_categories','summary','growth_today'];
         x = { type: t, metric: metrics.includes(a.metric) ? a.metric : 'expense', category: str(a.category, 50), payment_method: str(a.payment_method) ? normPayment(a.payment_method) : '', card: str(a.card, 60),
           year: intIn(a.year, 2000, 2100) || today.getFullYear(), month: intIn(a.month, 1, 12), compare_year: intIn(a.compare_year, 2000, 2100), compare_month: intIn(a.compare_month, 1, 12) };
         if (a.month === null || a.month === undefined || a.month === '') x.month = null;
@@ -439,6 +457,9 @@ export function describeAction(a, ctx) {
     case 'add_task': return `Add ${a.frequency === 'once' ? 'to-do' : a.frequency + ' task'} “${a.title}”${a.due_date ? ` due ${prettyDate(a.due_date)}` : ''}`;
     case 'complete_task': return `Mark “${a.task}” done`;
     case 'delete_task': return `Delete task “${a.task}”`;
+    case 'growth_check': return `${a.done === false ? 'Untick' : 'Tick'} ${a.all ? `all ${a.area ? { study: 'study', fitness: 'workout', habits: 'habit' }[a.area] + ' items' : 'growth items'}` : `“${a.item}”${a.area ? ` (${{ study: 'Study', fitness: 'Fitness', habits: 'Habits' }[a.area]})` : ''}`} · ${prettyDate(a.date)}`;
+    case 'growth_log': return `Log ${a.exercise.replace(/\s*\(.*$/, '')}: ${a.reps.join(' / ')} reps${a.weight ? ` · ${a.weight} kg` : ''} · ${prettyDate(a.date)}`;
+    case 'growth_measure': return `Check-in ${prettyDate(a.date)}:${a.weight ? ` weight ${a.weight} kg` : ''}${a.waist ? ` · waist ${a.waist} cm` : ''}`;
     default: return a.type;
   }
 }
@@ -450,7 +471,14 @@ export function extractDate(text, today) {
   let m; const t = String(text);
   const done = (d, re) => ({ date: toISO(d), rest: t.replace(re, ' ').replace(/\s+/g, ' ').trim(), found: true });
   if ((m = /\bday before yesterday\b/i.exec(t))) return done(addDays(today, -2), m[0]);
-  if ((m = /\byesterday\b/i.exec(t))) return done(addDays(today, -1), m[0]);
+  if ((m = /\byesterday(?:'s|’s)?(?![\w'’])/i.exec(t))) return done(addDays(today, -1), m[0]);
+  if ((m = /\bday after tomorrow\b/i.exec(t))) return done(addDays(today, 2), m[0]);
+  if ((m = /\btomorrow(?:'s|’s)?(?![\w'’])/i.exec(t))) return done(addDays(today, 1), m[0]);
+  if ((m = /\b(\d{1,2})\s+days?\s+(?:ago|back)\b/i.exec(t))) return done(addDays(today, -Number(m[1])), m[0]);
+  if ((m = /\b(?:last|previous|on)\s+(mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?\b/i.exec(t))) {
+    const want = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'].indexOf(m[1].slice(0, 3).toLowerCase());
+    const back = ((today.getDay() - want + 7) % 7) || 7; return done(addDays(today, -back), m[0]);
+  }
   if ((m = /\b(?:on\s+)?(\d{4})-(\d{2})-(\d{2})\b/.exec(t)) && fromISO(`${m[1]}-${m[2]}-${m[3]}`)) return done(fromISO(`${m[1]}-${m[2]}-${m[3]}`), m[0]);
   if ((m = /\b(?:on\s+)?(\d{1,2})[\/.](\d{1,2})[\/.](\d{2,4})\b/.exec(t))) {
     const y = m[3].length === 2 ? 2000 + +m[3] : +m[3]; const iso = `${y}-${pad2(m[2])}-${pad2(m[1])}`;
@@ -459,7 +487,11 @@ export function extractDate(text, today) {
   const mk = (dd, mi, yy) => { let y = yy ? +yy : today.getFullYear(); let d = new Date(y, mi, +dd); if (!yy && d > today) d = new Date(y - 1, mi, +dd); return d.getDate() === +dd ? d : null; };
   if ((m = new RegExp(`\\b(?:on\\s+)?(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?${MON_RE}\\b(?:,?\\s+(\\d{4}))?`, 'i').exec(t))) { const d = mk(m[1], monIdx(m[2]), m[3]); if (d) return done(d, m[0]); }
   if ((m = new RegExp(`\\b(?:on\\s+)?${MON_RE}\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?:,?\\s+(\\d{4}))?`, 'i').exec(t))) { const d = mk(m[2], monIdx(m[1]), m[3]); if (d) return done(d, m[0]); }
-  if ((m = /\btoday\b/i.exec(t))) return done(today, m[0]);
+  if ((m = /\bon\s+(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)\b/i.exec(t))) {
+    let d = new Date(today.getFullYear(), today.getMonth(), +m[1]); if (d > today) d = new Date(today.getFullYear(), today.getMonth() - 1, +m[1]);
+    if (d.getDate() === +m[1]) return done(d, m[0]);
+  }
+  if ((m = /\btoday(?:'s|’s)?(?![\w'’])/i.exec(t))) return done(today, m[0]);
   return { date: toISO(today), rest: t.trim(), found: false };
 }
 export function parseAmount(text) {
@@ -487,13 +519,117 @@ function mentionedItem(low, list, key = 'name') {
   for (const x of list || []) { const first = norm(x[key]).split(' ')[0]; if (first && first.length > 2 && t.includes(' ' + first + ' ')) return x; }
   return null;
 }
-const HELP = 'I can log expenses ("spent 350 on Swiggy with HDFC credit card"), income ("salary 85000"), categories ("add category Pets"), budgets ("set budget for Food & dining to 8000"), goals ("add yearly goal save 300000 reward trip"), progress ("add 10000 to Emergency fund"), tasks ("add daily task read 10 pages", "done read 10 pages"), and answer questions ("how much did I spend on food last month?").';
+// ---------- spelling correction for the offline rules ----------
+const TYPO_MAP = {
+  montly: 'monthly', mnthly: 'monthly', monthy: 'monthly', mothly: 'monthly', mntly: 'monthly', monthely: 'monthly', monthlly: 'monthly',
+  dialy: 'daily', daly: 'daily', dly: 'daily', dayly: 'daily', tmrw: 'tomorrow', tmrow: 'tomorrow', tomorow: 'tomorrow', tommorow: 'tomorrow', tommorrow: 'tomorrow', tomorrw: 'tomorrow',
+  yday: 'yesterday', ystrday: 'yesterday', yesterdy: 'yesterday', yesteday: 'yesterday', yestarday: 'yesterday', yesturday: 'yesterday', yestrday: 'yesterday', ystdy: 'yesterday',
+  tdy: 'today', tody: 'today', tsk: 'task', tsks: 'tasks', spnt: 'spent', spnd: 'spend', pd: 'paid', amt: 'amount', sal: 'salary', grcry: 'groceries', veggies: 'vegetables',
+};
+const BASE_VOCAB = ['add', 'create', 'spent', 'spend', 'paid', 'bought', 'salary', 'income', 'expense', 'expenses', 'monthly', 'daily', 'yearly', 'task', 'tasks', 'todo', 'habit', 'habits',
+  'budget', 'category', 'categories', 'goal', 'goals', 'reward', 'yesterday', 'today', 'tomorrow', 'credit', 'debit', 'card', 'cash', 'transfer', 'received', 'delete', 'remove',
+  'change', 'update', 'undo', 'summary', 'compare', 'month', 'year', 'done', 'completed', 'finished', 'mark', 'study', 'workout', 'weight', 'waist', 'pending', 'lunch', 'dinner',
+  'breakfast', 'coffee', 'snacks', 'groceries', 'grocery', 'petrol', 'diesel', 'swiggy', 'zomato', 'uber', 'rapido', 'amazon', 'flipkart', 'electricity', 'recharge', 'medicine',
+  'medicines', 'movie', 'clean', 'bike', 'lubricate', 'these', 'following', 'remind', 'milestone', 'savings', 'emergency', 'fund', 'transaction', 'entry', 'payment', 'insurance',
+  'investment', 'maintenance', 'vegetables', 'fruits', 'restaurant', 'shopping', 'travel', 'hotel', 'flight', 'yesterday', 'previous', 'latest', 'rename', 'keyword', 'statement',
+  'limit', 'exercise', 'pullups', 'pushups', 'squats', 'plank', 'reps', 'habit', 'fitness', 'weekly', 'every', 'reminder', 'chores', 'wash', 'service', 'servicing', 'laundry'];
+const PROTECT = new Set(['sent', 'went', 'want', 'meet', 'test', 'best', 'rest', 'lent', 'tent', 'bent', 'data', 'date', 'fees', 'food', 'good', 'gold', 'gift', 'some', 'same',
+  'more', 'most', 'much', 'many', 'what', 'when', 'with', 'from', 'have', 'been', 'that', 'this', 'they', 'them', 'then', 'than', 'were', 'will', 'would', 'should', 'could', 'just',
+  'also', 'only', 'very', 'into', 'over', 'after', 'before', 'about', 'each', 'last', 'next', 'first', 'plus', 'total', 'home', 'work', 'office', 'brother', 'sister', 'friend',
+  'wife', 'party', 'parts', 'part', 'moving', 'move', 'make', 'made', 'take', 'took', 'give', 'gave', 'book', 'books', 'back', 'week', 'days', 'hour', 'hours', 'time', 'times',
+  'left', 'right', 'need', 'needs', 'note', 'notes', 'show', 'tell', 'help', 'please', 'thanks', 'thank', 'okay', 'sure', 'like', 'love', 'fine', 'nice', 'great', 'well', 'bank',
+  'loan', 'debt', 'cost', 'costs', 'price', 'order', 'ordered', 'dining', 'cafe', 'cake', 'milk', 'bread', 'rice', 'chai', 'water', 'wifi', 'phone', 'mobile', 'doctor', 'shoes',
+  'clothes', 'shirt', 'jeans', 'watch', 'laptop', 'daughter', 'mother', 'father', 'family', 'house', 'room', 'rent', 'bill', 'bills', 'gas', 'tea', 'pay', 'cards', 'dues',
+  'does', 'dose', 'mark', 'marks', 'mail', 'email', 'call', 'calls', 'read', 'ride', 'rides', 'trip', 'trips', 'train', 'tickets', 'ticket', 'store', 'shop', 'mall', 'market',
+  'these', 'those', 'there', 'where', 'which', 'while', 'your', 'mine', 'ours', 'their', 'here', 'hers', 'other', 'others', 'again', 'still', 'even', 'ever', 'never', 'once',
+  'twice', 'many', 'every', 'item', 'items', 'list', 'lists', 'check', 'clear', 'close', 'open', 'start', 'stop', 'plan', 'plans', 'sets', 'kg', 'kgs', 'steps', 'pages']);
+function osa(a, b) {
+  const m = a.length, n = b.length; if (Math.abs(m - n) > 2) return 9;
+  const d = []; for (let i = 0; i <= m; i++) { d.push(new Array(n + 1).fill(0)); d[i][0] = i; } for (let j = 0; j <= n; j++) d[0][j] = j;
+  for (let i = 1; i <= m; i++) for (let j = 1; j <= n; j++) {
+    const c = a[i - 1] === b[j - 1] ? 0 : 1; d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + c);
+    if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+  }
+  return d[m][n];
+}
+// Corrects likely typos against the app vocabulary (command words, category keywords, your task/goal names).
+export function fixTypos(text, extraWords = []) {
+  const vocab = new Set(BASE_VOCAB);
+  for (const w of extraWords || []) for (const p of norm(w).split(' ')) if (p.length >= 3 && /^[a-z]+$/.test(p)) vocab.add(p);
+  const fixes = [];
+  const out = String(text || '').replace(/[A-Za-z]+/g, (w, offset, all) => {
+    if (/\d/.test(all[offset - 1] || '') ) return w; // keep "2k", "1.5L"
+    const lw = w.toLowerCase();
+    if (TYPO_MAP[lw]) { fixes.push([w, TYPO_MAP[lw]]); return TYPO_MAP[lw]; }
+    if (lw.length < 4 || vocab.has(lw) || PROTECT.has(lw)) return w;
+    const max = lw.length >= 7 ? 2 : 1; let best = null, bd = 9, tie = false;
+    for (const v of vocab) {
+      if (v[0] !== lw[0] || Math.abs(v.length - lw.length) > max) continue;
+      const dd = osa(lw, v); if (dd < bd) { bd = dd; best = v; tie = false; } else if (dd === bd && v !== best) tie = true;
+    }
+    if (best && bd <= max && !tie) { fixes.push([w, best]); return best; }
+    return w;
+  });
+  return { text: out, fixes };
+}
 
+const HELP = 'I can log expenses ("lunch 250, uber 180"), income ("salary 85000"), categories ("add category Pets"), budgets ("set budget for Food & dining to 8000"), goals ("add yearly goal save 300000 reward trip"), tasks ("add monthly tasks: 1. Clean the bike 2. Lubricate the moving parts", "done clean the bike"), your Growth plan ("mark today\'s study done", "log pull-ups 10 8 8", "weight 68.4", "what\'s pending today?"), and answer questions ("how much did I spend on food last month?").';
+const capFirstL = s => String(s || '').charAt(0).toUpperCase() + String(s || '').slice(1);
+function normArea(v) { const s = norm(v); if (/stud|learn|course|plan/.test(s)) return 'study'; if (/fit|work ?out|gym|exercis|train/.test(s)) return 'fitness'; if (/habit/.test(s)) return 'habits'; return ''; }
+const LIST_MARK = /(?:^|[\s.:;,])\d{1,2}[.)]\s+(?=\S)/g;
+function splitList(s, capitalize = true) {
+  let parts;
+  if ((String(s).match(LIST_MARK) || []).length >= 1 && /(?:^|[\s.:;,])1[.)]\s/.test(s)) parts = String(s).split(LIST_MARK);
+  else parts = String(s).split(/\s*(?:\n|;|,|•|\s-\s|\s\*\s)\s*/);
+  return parts.map(x => x.replace(/^[\s.:;,\-–•*]+|[\s.:;,\-–•*]+$/g, '').replace(/\s+/g, ' ').trim()).filter(x => x.length >= 2 && /[a-z]/i.test(x) && !/^(?:to|as|in|into|under|for|my|the|and|with|of|on|list)$/i.test(x)).slice(0, 15).map(x => (capitalize ? capFirstL(x) : x));
+}
+const MONEY_CUE = /₹|\brs\.?(?=\s|\d|$)|\binr\b|rupees?|\b(spent|spend|paid|pay|bought|buy|purchased?|cost|costs|bill|salary|income|received|earned|credited|refund|cashback|bonus|expense|emi|rent|fees?|recharge|ordered|order|upi|gpay|phonepe|paytm|cash|card)\b/i;
+const NON_MONEY = /\b(tasks?|to-?dos?|habits?|reps?|sets?|kgs?|km|cm|pages?|minutes?|mins?|hours?|hrs?|steps|times|days?)\b/i;
+function txnFrom(seg, date, ctx) {
+  const amt = parseAmount(seg); if (!amt) return null;
+  const isIncome = /\b(salary|payroll|received|got paid|earned|income|bonus|refund|cashback|credited|interest)\b/i.test(seg) && !/\b(spent|paid|bought|purchase)\b/i.test(seg);
+  const kind = isIncome ? 'income' : 'expense';
+  const card = mentionedItem(seg, ctx.cards);
+  const guessed = guessCategory(seg, ctx.categories, kind);
+  if (!MONEY_CUE.test(seg) && !guessed && !card && (amt.value < 20 || NON_MONEY.test(seg))) return null;
+  const payment = /credit ?card|\bcc\b/i.test(seg) ? 'Credit card' : /debit ?card/i.test(seg) ? 'Debit card' : /\bcash\b/i.test(seg) ? 'Cash' : /\b(neft|imps|bank transfer|net ?banking)\b/i.test(seg) ? 'Bank transfer' : /\b(upi|gpay|google pay|phonepe|paytm)\b/i.test(seg) ? 'UPI' : card ? 'Credit card' : /\bcard\b/i.test(seg) ? 'Credit card' : isIncome ? 'Bank transfer' : 'UPI';
+  let desc = seg.replace(amt.match, ' ')
+    .replace(/\b(i|have|has|had|just|spent|spend|paid|pay|bought|buy|purchased?|expense|received|got|earned|credited|using|used|via|through|by|with|on|for|at|from|to|my|the|a|an|of|rs|inr|rupees?|today|credit ?card|debit ?card|card|cash|upi|gpay|google pay|phonepe|paytm|neft|imps|bank transfer|net ?banking)\b/gi, ' ')
+    .replace(/[₹.,!]/g, ' ');
+  if (card) desc = desc.replace(new RegExp('\\b(' + norm(card.name).split(' ').map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')\\b', 'gi'), ' ');
+  desc = desc.replace(/\b(hdfc|icici|sbi|axis|kotak|amex|yes bank|idfc|rbl|au)\b/gi, ' ').replace(/\s+/g, ' ').trim();
+  if (!desc) desc = isIncome ? 'Income' : 'Expense';
+  desc = capFirstL(desc);
+  const cat = /\bsalary|payroll\b/i.test(seg) && isIncome ? findByName(ctx.categories, 'Salary') : guessed;
+  return { type: 'add_transaction', txn_type: kind, amount: amt.value, description: /\bsalary\b/i.test(seg) && isIncome ? 'Salary' : desc, category: cat ? cat.name : '', payment_method: payment, card: card ? card.name : '', date };
+}
+const AREA_WORD = '(study|learning|workout|fitness|gym|exercise|training|habits?)';
 export function parseMessage(text, ctx) {
-  const today = ctx.today; const raw = String(text || '').trim();
-  const out = (reply, actions = []) => ({ reply, actions });
-  if (!raw) return out(HELP);
+  const today = ctx.today; const original = String(text || '').trim();
+  if (!original) return { reply: HELP, actions: [] };
+  const extra = [...(ctx.categories || []).flatMap(c => [c.name, ...(c.keywords || [])]), ...(ctx.tasks || []).map(t => t.title), ...(ctx.goals || []).map(g => g.title), ...(ctx.cards || []).map(c => c.name)];
+  const { text: raw, fixes } = fixTypos(original, extra);
+  const note = fixes.length ? `\n(I read ${fixes.slice(0, 4).map(([a, b]) => `“${a}” as “${b}”`).join(', ')}.)` : '';
+  const out = (reply, actions = []) => ({ reply: reply + note, actions });
+  const gx = ctx.growth || null;
   const low = raw.toLowerCase(); let m;
+
+  const { date, rest, found: dateFound } = extractDate(raw, today);
+
+  // growth: weight / waist check-in
+  if ((m = /^(?:my\s+)?(?:body\s*)?(weight|weighed|waist)\s*(?:is|was|:|=|-)?\s*(\d{2,3}(?:\.\d+)?)\s*(?:kgs?|cm)?(?:\s*(?:,|and|&)?\s*(?:my\s+)?(weight|waist)\s*(?:is|was|:|=|-)?\s*(\d{2,3}(?:\.\d+)?)\s*(?:kgs?|cm)?)?\s*\.?$/i.exec(rest))) {
+    const a = { type: 'growth_measure', date }; const set = (k, v) => { if (/waist/i.test(k)) a.waist = +v; else a.weight = +v; };
+    set(m[1], m[2]); if (m[3]) set(m[3], m[4]);
+    return out('Saving your check-in — confirm below.', [a]);
+  }
+  // growth: tick a whole area
+  if ((m = new RegExp(`^(?:mark\\s+|tick\\s+)?(?:all\\s+(?:of\\s+)?)?(?:today'?s\\s+|my\\s+|the\\s+)?${AREA_WORD}(?:\\s+(?:tasks?|items?|plan|session))?\\s+(?:is\\s+|are\\s+|as\\s+)?(?:all\\s+)?(?:done|completed?|finished)\\s*\\.?$`, 'i').exec(rest))
+    || (m = new RegExp(`^(?:done|completed?|finished|mark(?:ed)?|tick(?:ed)?)\\s+(?:with\\s+)?(?:all\\s+(?:of\\s+)?)?(?:today'?s\\s+|my\\s+|the\\s+)?${AREA_WORD}(?:\\s+(?:tasks?|items?|plan|session))?(?:\\s+(?:as\\s+)?(?:done|complete[d]?))?\\s*\\.?$`, 'i').exec(rest))) {
+    return out('Great work — confirm below.', [{ type: 'growth_check', area: normArea(m[1]), all: true, item: '', date }]);
+  }
+  // growth plan status
+  if (/\b(pending|left to do|what'?s? (?:on )?(?:my )?(?:plan|agenda)|today'?s (?:plan|tasks?|study|workout|habits)|what (?:should|do|shall) i (?:study|do|train|learn)|study today|workout today|my day)\b/i.test(low) && !/\b(spent|spend|paid|expense|income|salary|budget)\b/.test(low))
+    return out("Here's your day:", [{ type: 'query', metric: 'growth_today' }]);
 
   // questions
   if (/^(how much|how many|what('s| is| are| did| was)?|show|total|summary|summari[sz]e|overview|compare|balance|where did|top )/i.test(raw) || /\?\s*$/.test(raw)) {
@@ -512,7 +648,35 @@ export function parseMessage(text, ctx) {
     }
     return out("Here's what I found:", [q]);
   }
-  const { date, rest } = extractDate(raw, today);
+
+  // growth: rep log for today's workout ("log pull-ups 10 8 8", "bench press 12,10,8 at 40kg")
+  if (gx && (gx.exercises || []).length && !MONEY_CUE.test(rest)
+    && (m = /^(?:log(?:ged)?\s+|did\s+)?([a-z][a-z \-&/()]*?)[\s:,-]+((?:\d{1,3}\s*(?:,|\/|x|\s)\s*)*\d{1,3})\s*(?:reps?)?(?:\s*(?:@|at|with|,)?\s*(\d{1,3}(?:\.\d+)?)\s*kgs?)?\s*\.?$/i.exec(rest))) {
+    const list = gx.exercises.flatMap(e => [{ name: e.gym }, { name: e.home }]);
+    const hit = findByName(list, m[1]);
+    if (hit && norm(hit.name).split(' ').some(w => w.length > 2 && norm(m[1]).includes(w.replace(/s$/, '')))) {
+      const reps = m[2].split(/[^\d]+/).filter(Boolean).map(Number);
+      return out(`Logging ${hit.name.replace(/\s*\(.*$/, '')} — confirm below.`, [{ type: 'growth_log', exercise: hit.name, reps, weight: m[3] ? +m[3] : null, date }]);
+    }
+  }
+
+  // tasks (one or many) — "add monthly tasks: 1. Clean the bike 2. Lubricate the moving parts", "add X to monthly tasks", "monthly task X"
+  const TASK_WORD = /\b(tasks?|to-?dos?|to do list|habits?|chores?|reminders?)\b/i;
+  if (TASK_WORD.test(rest) && !/^(?:done|completed?|finished|mark|tick|delete|remove|how|what|show)\b/i.test(rest)
+    && (/^(?:please\s+)?(?:can you\s+)?(?:add|create|make|new|put|include|set ?up|schedule|insert)\b/i.test(rest) || /^(?:daily|monthly|one[- ]?time|recurring|every (?:day|month)|each (?:day|month)|tasks?|to-?dos?|chores?)\b/i.test(rest))) {
+    const frequency = /\b(monthly|every month|each month|per month|once a month)\b/i.test(rest) ? 'monthly' : /\b(daily|every ?day|each day|habits?)\b/i.test(rest) ? 'daily' : 'once';
+    let body = rest.replace(/^(?:please\s+)?(?:can you\s+)?(?:add|create|make|new|put|include|set ?up|schedule|insert)\s+/i, ' ');
+    body = body.replace(/\b(?:these|those|the following|following|below|some|a few|few)\b/gi, ' ');
+    body = body.replace(/\b(?:as|to|into|in|under|for|on)\s+(?:my\s+|the\s+|our\s+)?(?:list\s+of\s+)?(?:daily|monthly|one[- ]?time|recurring)?\s*(?:tasks?|to-?dos?|to do list|list|habits?|chores?)\b/gi, ' ');
+    body = body.replace(/\b(?:new\s+)?(?:daily|monthly|one[- ]?time|recurring)?\s*(?:tasks?|to-?dos?|habits?|chores?|reminders?)\b/gi, ' ');
+    body = body.replace(/\b(?:to|as|in|into|under|for)\s+(?:my\s+|the\s+)?(?:daily|monthly|one[- ]?time|recurring)\b/gi, ' ');
+    body = body.replace(/\b(?:every|each|per)\s+(?:day|month)\b|\bonce a month\b|\b(?:daily|monthly)\b/gi, ' ');
+    const items = splitList(body);
+    if (!items.length) return out('What should the task be called? For example: “add monthly task clean the bike”.');
+    const due_date = frequency === 'once' && dateFound && date !== toISO(today) ? date : null;
+    return out(items.length > 1 ? `Adding ${items.length} ${frequency === 'once' ? 'to-dos' : frequency + ' tasks'} — confirm below.` : 'Confirm the task below.', items.map(title => ({ type: 'add_task', title, frequency, due_date })));
+  }
+  if ((m = /^(?:remind me to)\s+(.+)$/i.exec(rest))) return out('Confirm the task below.', [{ type: 'add_task', title: capFirstL(m[1]), frequency: 'once', due_date: dateFound && date !== toISO(today) ? date : null }]);
 
   if ((m = /^(?:please\s+)?(?:add|create|make|new)\s+(?:a\s+|an\s+)?(?:new\s+)?(income\s+|expense\s+)?category\s*(?:called|named|:)?\s*(.+?)(?:\s+with\s+(?:a\s+)?(?:monthly\s+)?budget\s+(?:of\s+)?(.+))?$/i.exec(rest)))
     return out('Sure — confirm the new category below.', [{ type: 'add_category', name: m[2].replace(/^["“']|["”']$/g, ''), kind: /income/i.test(m[1] || '') ? 'income' : 'expense', monthly_budget: m[3] ? parseAmount(m[3])?.value : null, keywords: [] }]);
@@ -522,7 +686,6 @@ export function parseMessage(text, ctx) {
     const a = parseAmount(m[2]); if (a) return out('Confirm the budget below.', [{ type: 'set_budget', category: m[1], amount: a.value }]);
   }
   if ((m = /^(?:always\s+)?(?:put|map|classify|categori[sz]e|treat)\s+(.+?)\s+(?:under|in|into|as)\s+(.+?)(?:\s+category)?$/i.exec(rest))) return out('Got it — I\'ll remember that.', [{ type: 'add_keyword', keyword: m[1].replace(/^["“']|["”']$/g, ''), category: m[2] }]);
-
   if ((m = /^(?:add|new|create)\s+(?:a\s+|my\s+)?(?:credit\s+)?card\s+(.+)$/i.exec(rest))) {
     const s = m[1]; const name = s.split(/\s+(?:with|limit|statement|due|ending)\b/i)[0].trim();
     const lim = /limit\s*(?:of\s*)?([\d.,]+\s*(?:k|l|lakhs?|lacs?)?)/i.exec(s), st = /statement\s*(?:day|date)?\s*(?:on\s*)?(\d{1,2})/i.exec(s), du = /due\s*(?:day|date)?\s*(?:on\s*)?(\d{1,2})/i.exec(s), l4 = /ending\s*(?:in\s*)?(\d{4})/i.exec(s);
@@ -536,7 +699,6 @@ export function parseMessage(text, ctx) {
     const a = parseAmount(rest); const d = /\bon\s+(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\b/i.exec(rest);
     if (a) return out('Confirm your monthly salary below.', [{ type: 'set_salary', amount: a.value, salary_day: d ? +d[1] : null }]);
   }
-
   // goals
   if ((m = /^(?:add|create|set|new)\s+(?:a\s+|an\s+)?(yearly|monthly|annual)?\s*goal\b\s*(?:to\s+|:|-)?\s*(.+)$/i.exec(rest))) {
     let body = m[2]; let reward = '';
@@ -546,7 +708,7 @@ export function parseMessage(text, ctx) {
     const period = /month/i.test(m[1] || '') ? 'monthly' : 'yearly';
     const unitM = amt && goal_type === 'count' ? new RegExp(amt.match.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s+([a-z]+)', 'i').exec(body) : null;
     const target = amt ? amt.value : goal_type === 'habit' ? (period === 'monthly' ? daysInMonth(today.getFullYear(), today.getMonth()) : 365) : null;
-    return out('Here is your new goal — confirm to save it.', [{ type: 'add_goal', title: body.charAt(0).toUpperCase() + body.slice(1), goal_type, period, target, unit: unitM ? unitM[1] : (goal_type === 'habit' ? 'days' : ''), money_source: 'savings', reward, milestones: [] }]);
+    return out('Here is your new goal — confirm to save it.', [{ type: 'add_goal', title: capFirstL(body), goal_type, period, target, unit: unitM ? unitM[1] : (goal_type === 'habit' ? 'days' : ''), money_source: 'savings', reward, milestones: [] }]);
   }
   if ((m = /^(?:add|log|put|saved?|deposit(?:ed)?|transfer(?:red)?)\s+(.+?)\s+(?:to|towards?|into|for|in)\s+(?:my\s+|the\s+)?(.+?)(?:\s+goal)?$/i.exec(rest))) {
     const g = findByName(ctx.goals, m[2], 'title'); const a = parseAmount(m[1]);
@@ -556,14 +718,16 @@ export function parseMessage(text, ctx) {
     const g = findByName(ctx.goals, m[2], 'title') || mentionedItem(m[2], ctx.goals, 'title');
     if (g) return out(`Logging that on “${g.title}”.`, [{ type: 'log_goal', goal: g.title, amount: +m[1], date }]);
   }
-  if ((m = /^(?:add|create|new)\s+(?:a\s+)?(daily|monthly|one[- ]?time)?\s*(?:task|todo|to-do|to do|habit)\s*:?\s*(.+)$/i.exec(rest)) || (m = /^(?:remind me to)\s+()(.+)$/i.exec(rest))) {
-    const f = (m[1] || '').toLowerCase(); const frequency = f === 'daily' ? 'daily' : f === 'monthly' ? 'monthly' : 'once';
-    return out('Confirm the task below.', [{ type: 'add_task', title: m[2], frequency, due_date: frequency === 'once' && /\b(today|tomorrow)\b|\d/.test(raw) && date !== toISO(today) ? date : null }]);
-  }
-  if ((m = /^(?:completed?|finished|done(?:\s+with)?|mark(?:ed)?|tick(?:ed)?)\s+(?:the\s+)?(.+?)(?:\s+as\s+(?:done|complete[d]?))?(?:\s+milestone)?$/i.exec(rest))) {
-    const name = m[1];
-    for (const g of ctx.goals || []) { const ms = findByName((ctx.milestones || []).filter(x => x.goal_id === g.id && !x.done), name, 'title'); if (ms) return out('Milestone reached! 🎉', [{ type: 'complete_milestone', goal: g.title, milestone: ms.title }]); }
+  // completing something: milestone → task → growth item
+  const doneName = ((m = /^(?:completed?|finished|done(?:\s+with)?|mark(?:ed)?|tick(?:ed)?)\s+(?:the\s+)?(.+?)(?:\s+as\s+(?:done|complete[d]?))?(?:\s+milestone)?\s*\.?$/i.exec(rest)) && m[1])
+    || ((m = /^(?:i\s+)?(.+?)\s+(?:is\s+|are\s+)?(?:done|completed|finished)\s*\.?$/i.exec(rest)) && m[1]) || '';
+  if (doneName) {
+    const name = doneName.replace(/^(?:today'?s|my)\s+/i, '');
+    for (const g of ctx.goals || []) { const ms = findByName((ctx.milestones || []).filter(x => x.goal_id === g.id && !x.done), name, 'title'); if (ms) return out('Milestone reached! \uD83C\uDF89', [{ type: 'complete_milestone', goal: g.title, milestone: ms.title }]); }
     const task = findByName(ctx.tasks, name, 'title'); if (task) return out('Well done! ✅', [{ type: 'complete_task', task: task.title, date }]);
+    if (gx) for (const [k, list] of [['study', gx.study], ['habits', gx.habits], ['fitness', gx.fitness]]) {
+      const hit = findByName((list || []).map(n => ({ name: n })), name); if (hit) return out('Nice work! ✅', [{ type: 'growth_check', area: k, item: hit.name, all: false, date }]);
+    }
   }
   if ((m = /^(?:delete|remove)\s+(?:the\s+)?task\s+(.+)$/i.exec(rest))) return out('Please confirm.', [{ type: 'delete_task', task: m[1] }]);
   if (/^(?:undo|delete|remove)\b(?:\s+(?:the\s+)?(?:last|latest|previous)\s*(?:expense|transaction|entry|income)?)?$/i.test(rest)) return out('Confirm the deletion below.', [{ type: 'delete_transaction', match: { last: true } }]);
@@ -571,27 +735,18 @@ export function parseMessage(text, ctx) {
     const target = m[2].trim(); const a = parseAmount(target);
     const what = m[1].replace(/['’]s\b/gi, ' ').replace(/^(?:last|latest|previous)$/i, '').replace(/\s+/g, ' ').trim();
     const match = what && !/^(last|latest|previous)\b/i.test(what) ? { description: what.replace(/\b(my|the|last|latest)\b/gi, '').trim() } : { last: true };
-    if (extractDate(raw, today).found) match.date = date;
+    if (dateFound) match.date = date;
     const changes = a && /^[₹\d]|^rs/i.test(target) ? { amount: a.value } : { category: target.replace(/\s+category$/i, '') };
     return out('Confirm the change below.', [{ type: 'edit_transaction', match, changes }]);
   }
 
-  // money in / out
-  const amt = parseAmount(rest);
-  if (amt) {
-    const isIncome = /\b(salary|payroll|received|got paid|earned|income|bonus|refund|cashback|credited|interest)\b/i.test(rest) && !/\b(spent|paid|bought|purchase)\b/i.test(rest);
-    const card = mentionedItem(rest, ctx.cards);
-    let payment = /credit ?card|\bcc\b/i.test(rest) ? 'Credit card' : /debit ?card/i.test(rest) ? 'Debit card' : /\bcash\b/i.test(rest) ? 'Cash' : /\b(neft|imps|bank transfer|net ?banking)\b/i.test(rest) ? 'Bank transfer' : /\b(upi|gpay|google pay|phonepe|paytm)\b/i.test(rest) ? 'UPI' : card ? 'Credit card' : /\bcard\b/i.test(rest) ? 'Credit card' : isIncome ? 'Bank transfer' : 'UPI';
-    let desc = rest.replace(amt.match, ' ')
-      .replace(/\b(i|have|has|had|just|spent|spend|paid|pay|bought|buy|purchased?|expense|received|got|earned|credited|using|used|via|through|by|with|on|for|at|from|to|my|the|a|an|of|rs|inr|rupees?|today|credit ?card|debit ?card|card|cash|upi|gpay|google pay|phonepe|paytm|neft|imps|bank transfer|net ?banking)\b/gi, ' ')
-      .replace(/[₹.,!]/g, ' ');
-    if (card) desc = desc.replace(new RegExp('\\b' + norm(card.name).split(' ').map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + '\\b', 'gi'), ' ');
-    desc = desc.replace(/\b(hdfc|icici|sbi|axis|kotak|amex|yes bank|idfc|rbl|au)\b/gi, ' ').replace(/\s+/g, ' ').trim();
-    if (!desc) desc = isIncome ? 'Income' : 'Expense';
-    desc = desc.charAt(0).toUpperCase() + desc.slice(1);
-    const kind = isIncome ? 'income' : 'expense';
-    const cat = /\bsalary|payroll\b/i.test(rest) && isIncome ? findByName(ctx.categories, 'Salary') : guessCategory(rest, ctx.categories, kind);
-    return out(isIncome ? 'Nice! Confirm the income below.' : 'Got it — confirm and I\'ll save it.', [{ type: 'add_transaction', txn_type: kind, amount: amt.value, description: /\bsalary\b/i.test(rest) && isIncome ? 'Salary' : desc, category: cat ? cat.name : '', payment_method: payment, card: card ? card.name : '', date }]);
-  }
+  // money in / out — one or several entries ("lunch 250, uber 180, coffee 90")
+  const tryMany = segs => { segs = segs.map(s => s.trim()).filter(Boolean); if (segs.length < 2 || !segs.every(s => parseAmount(s))) return null; const acts = segs.map(s => txnFrom(s, date, ctx)); return acts.every(Boolean) ? acts : null; };
+  const listed = (rest.match(LIST_MARK) || []).length >= 2 ? tryMany(splitList(rest, false)) : null;
+  const many = listed || tryMany(rest.split(/\s*(?:,|;|\n)\s*/)) || tryMany(rest.split(/\s+(?:and|&|\+)\s+/i));
+  if (many) return out(`Got ${many.length} entries — confirm to save them.`, many);
+  const one = txnFrom(rest, date, ctx);
+  if (one) return out(one.txn_type === 'income' ? 'Nice! Confirm the income below.' : 'Got it — confirm and I\'ll save it.', [one]);
+  if (parseAmount(rest)) return out("I wasn't sure that was money. If it's an expense, say it like “spent 250 on lunch”. If it's a task, say “add monthly task clean the bike”.");
   return out("I didn't quite catch that. " + HELP);
 }
