@@ -1,11 +1,26 @@
-// MONO service worker — network-first for app files, offline fallback from cache.
-const CACHE = 'mono-v1.0.0';
-const SHELL = ['./', './index.html', './css/app.css', './js/app.js', './js/logic.js', './js/excel.js', './manifest.webmanifest', './icons/icon-192.png'];
-self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
-self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())); });
+// MONO service worker — network first, offline fallback from cache.
+// Always tries the network so new versions show up straight away.
+const CACHE = 'mono-v2';
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', e => e.waitUntil((async () => {
+  for (const k of await caches.keys()) if (k !== CACHE) await caches.delete(k);
+  await self.clients.claim();
+})()));
 self.addEventListener('fetch', e => {
-  const req = e.request; const url = new URL(req.url);
-  if (req.method !== 'GET' || url.origin !== self.location.origin) return; // never touch Supabase / Gemini / CDN calls
-  e.respondWith(fetch(req).then(res => { if (res.ok) { const copy = res.clone(); caches.open(CACHE).then(c => c.put(req, copy)); } return res; })
-    .catch(() => caches.match(req).then(r => r || caches.match('./index.html'))));
+  const req = e.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  e.respondWith((async () => {
+    try {
+      const res = await fetch(new Request(req.url, { cache: 'no-cache', credentials: 'same-origin' }));
+      if (res && res.ok) { const c = await caches.open(CACHE); c.put(req.url, res.clone()).catch(() => {}); }
+      return res;
+    } catch (err) {
+      const hit = await caches.match(req.url);
+      if (hit) return hit;
+      if (req.mode === 'navigate') { const idx = (await caches.match(new URL('./index.html', self.location.href).href)) || (await caches.match(new URL('./', self.location.href).href)); if (idx) return idx; }
+      throw err;
+    }
+  })());
 });

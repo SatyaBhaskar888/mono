@@ -1,5 +1,5 @@
 // MONO — Excel workbook export (ExcelJS loaded on demand from CDN)
-import * as L from './logic.js';
+import * as L from './logic.js?v=2';
 const EXCELJS_URLS = ['https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js', 'https://unpkg.com/exceljs@4.4.0/dist/exceljs.min.js'];
 
 function loadScript(src) {
